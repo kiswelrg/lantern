@@ -12,7 +12,7 @@ A site is a folder served at `/<name>/` through the symlink `sites/<name>`. In i
   including nested READMEs. Browser saves update the linked source file and record full
   before/after text, UTC timestamp and the request IP in Lantern's private
   `.state/readme-history.sqlite3`. All LAN visitors can edit; identity is `Editor <IP>`.
-  Apps and other filenames are not editable. `lantern-editor.service` (installed by
+  Apps and other filenames are not editable. The `lantern-editor` unit (installed by
   `lantern install`) supplies the editor through Caddy's private Unix socket.
   History displays compact line diffs with three context lines; complete snapshots remain
   in SQLite and are available through the existing revision endpoint.

@@ -4,13 +4,15 @@ Serve repository docs and small web apps on your LAN. Actions performed through 
 
 ## Setup
 
-Requires Linux with systemd, Caddy 2.8 or newer, and `uv`. Lantern runs its own Caddy instance and uses admin port `2019` by default.
+Requires Linux with systemd or macOS, plus Caddy 2.8 or newer and `uv` (macOS: `brew install caddy uv`). Lantern runs its own Caddy instance and uses admin port `2019` by default.
 
 ```bash
-bin/lantern install
+bin/lantern install              # or: install --port 8088, when 8080 is taken
 ```
 
 Open `http://<host>:8080/` to see what's hosted.
+
+On macOS lantern runs as LaunchAgents: it starts when you log in and stops when you log out. Logs are in `~/Library/Logs/lantern/` and aren't rotated. macOS keeps background programs out of `~/Documents`, `~/Desktop` and `~/Downloads`, so serve folders from elsewhere.
 
 ## Publish docs
 
@@ -31,7 +33,7 @@ See the [example site](sites/_example/README.md) for Markdown, frontmatter, and 
 ```bash
 lantern add-app my-tool
 # Edit apps/my-tool/run.sh to start your app on 127.0.0.1:$PORT
-systemctl --user enable --now lantern-app@my-tool
+lantern start my-tool
 lantern check my-tool
 ```
 
@@ -71,14 +73,16 @@ usage: lantern <command> [args]
                            renders, same-origin links on it resolve
   list                     sites (-> targets) and apps (port, status, tunnel/proxy, own port)
   content                  print the content repo path (creates it on first use)
+  start | stop | restart [<app>]
+                           an app's unit, or lantern itself; started units come back at login
+  logs [<app>] [-f]        its last 50 log lines; -f follows
   reload                   validate the Caddyfile, then reload Caddy
   doctor                   check caddy, service, port, links and apps
-  install [--port N]       install/refresh the systemd user units, link ~/.local/bin/lantern and
-                           the Claude skill, start lantern
+  install [--port N]       install/refresh lantern's units, link ~/.local/bin/lantern and the
+                           Claude skill, start lantern
 
-An app (not a proxy) runs as the systemd user unit lantern-app@<name>:
-  systemctl --user restart lantern-app@<name>     restart it, e.g. after editing its config
-  journalctl --user -u lantern-app@<name> -n 50   its recent log
+An app (not a proxy) runs as the unit lantern-app@<name>: a systemd user unit on Linux, a
+LaunchAgent on macOS.
 ```
 
 See the [maintainer notes](CLAUDE.md) for internals and tests.

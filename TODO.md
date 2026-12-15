@@ -71,6 +71,11 @@ Work top to bottom. Each phase should end in a working, testable state.
 - [ ] HTTPS upstreams for `add-proxy` (self-signed: `tls_insecure_skip_verify`)
 - [ ] Round trip through the real units: a tunnel once key login to its ssh host works
 
+## Phase 4c — macOS
+- [x] Service layer in `bin/lantern`: systemd or launchd; `start` / `stop` / `restart` / `logs`
+- [x] bash 3.2 and BSD tools; smoke tests pass on macOS, with one app through real launchd
+- [ ] Rerun `tests/smoke.sh` on Linux (the Linux side was only checked with stubbed systemd)
+
 ## Phase 5 — Landing page
 - [x] `/` lists all sites and apps (title from README frontmatter / leading `# heading`, else the
       name; `description` from frontmatter), live on every request via `_shared/index.html`

@@ -29,6 +29,131 @@ LANTERN_PORT="${LANTERN_PORT:-8080}"
 LANTERN_CONTENT="${LANTERN_CONTENT:-$(dirname "$LANTERN_ROOT")/lantern-content}"
 export LANTERN_ROOT LANTERN_PORT LANTERN_CONTENT
 
+# ---------- services ----------
+# Lantern's long-running parts are units: `lantern` (Caddy), `lantern-editor` and one
+# `lantern-app@<name>` per app. systemd runs them on Linux; on macOS launchd does, as
+# LaunchAgents with the same names. Only this section knows which.
+
+MACOS=0
+[[ "$(uname -s)" == Darwin ]] && MACOS=1
+LAUNCHD_DOMAIN="gui/$(id -u)"
+AGENT_DIR="$HOME/Library/LaunchAgents" LOG_DIR="$HOME/Library/Logs/lantern" LABEL_PREFIX=""
+if [[ -n "${LANTERN_LAUNCHD_DIR:-}" ]]; then # tests: plists, logs and labels of their own
+  AGENT_DIR=$LANTERN_LAUNCHD_DIR LOG_DIR=$LANTERN_LAUNCHD_DIR
+  LABEL_PREFIX="$(basename "$LANTERN_LAUNCHD_DIR")."
+fi
+((!MACOS)) || UNIT_DIR=$AGENT_DIR
+
+# Unit files `install` writes and `doctor` compares. launchd has no template units, so
+# there each started app has a file of its own.
+unit_files() {
+  local f
+  if ((!MACOS)); then
+    printf '%s\n' lantern.service lantern-app@.service lantern-editor.service
+    return
+  fi
+  printf '%s\n' "${LABEL_PREFIX}lantern.plist" "${LABEL_PREFIX}lantern-editor.plist"
+  for f in "$UNIT_DIR/${LABEL_PREFIX}lantern-app@"*.plist; do
+    [[ ! -f "$f" ]] || basename "$f"
+  done
+}
+
+# A unit file's content: its template with this machine's paths filled in.
+render_unit() { # file name, as printed by unit_files
+  local caddy uv unit
+  caddy="$(caddy_bin)" uv="$(command -v uv || true)"
+  if ((!MACOS)); then
+    sed -e "s|@LANTERN_ROOT@|$LANTERN_ROOT|g" -e "s|@CADDY@|$caddy|g" -e "s|@UV@|$uv|g" \
+      "$LANTERN_ROOT/systemd/$1"
+    return
+  fi
+  unit="${1%.plist}" unit="${unit#"$LABEL_PREFIX"}"
+  sed -e "s|@LANTERN_ROOT@|$LANTERN_ROOT|g" -e "s|@UNIT@|$unit|g" \
+    -e "s|@LABEL@|$LABEL_PREFIX$unit|g" -e "s|@LOG@|$LOG_DIR/$unit.log|g" \
+    -e "s|@PATH@|$HOME/.local/bin:$(dirname "${caddy:-/usr/bin/caddy}"):$(dirname "${uv:-/usr/bin/uv}"):/usr/bin:/bin:/usr/sbin:/sbin|g" \
+    "$LANTERN_ROOT/launchd/lantern.plist"
+}
+
+# Where a unit's plist is installed (macOS). Aborts rather than return a partial path.
+unit_plist() { # unit
+  printf '%s/%s.plist' "${UNIT_DIR:?}" "$LABEL_PREFIX${1:?}"
+}
+
+# active, inactive or failed (systemd has a few more).
+unit_state() { # unit
+  if ((!MACOS)); then
+    systemctl --user is-active "$1" 2>/dev/null || true
+    return
+  fi
+  local out
+  out="$(launchctl print "$LAUNCHD_DOMAIN/$LABEL_PREFIX$1" 2>/dev/null)" || { echo inactive; return; }
+  case "$out" in
+    *$'\n\tstate = running\n'*) echo active ;;
+    *"last exit code = "[1-9]*) echo failed ;;
+    *) echo inactive ;;
+  esac
+}
+
+unit_active() { # unit
+  if ((MACOS)); then [[ "$(unit_state "$1")" == active ]]; else systemctl --user is-active --quiet "$1" 2>/dev/null; fi
+}
+
+# Starts at login/boot?
+unit_enabled() { # unit
+  if ((MACOS)); then [[ -f "$(unit_plist "$1")" ]]; else systemctl --user is-enabled --quiet "$1" 2>/dev/null; fi
+}
+
+launchd_loaded() { launchctl print "$LAUNCHD_DOMAIN/$LABEL_PREFIX$1" >/dev/null 2>&1; }
+
+# bootout returns before the job is gone, and bootstrap fails while it isn't: wait.
+launchd_unload() { # unit
+  local i
+  launchd_loaded "$1" || return 0
+  launchctl bootout "$LAUNCHD_DOMAIN/$LABEL_PREFIX$1" 2>/dev/null || true
+  for ((i = 0; i < 50; i++)); do
+    launchd_loaded "$1" || return 0
+    sleep 0.2
+  done
+  die "$1 did not stop"
+}
+
+launchd_load() { # unit: (re)write its plist, then (re)start it from that
+  local plist
+  plist="$(unit_plist "$1")"
+  mkdir -p "$UNIT_DIR" "$LOG_DIR"
+  render_unit "$(basename "$plist")" > "$plist"
+  launchd_unload "$1"
+  launchctl enable "$LAUNCHD_DOMAIN/$LABEL_PREFIX$1"
+  launchctl bootstrap "$LAUNCHD_DOMAIN" "$plist" || die "launchd refused $plist"
+}
+
+# Start a unit now and at every login. On Linux the editor follows lantern.service by itself.
+unit_start() { # unit
+  if ((!MACOS)); then
+    systemctl --user enable --now "$1"
+    return
+  fi
+  [[ "$1" != lantern ]] || launchd_load lantern-editor
+  launchd_load "$1"
+}
+
+unit_stop() { # unit: now, and don't start it again
+  if ((!MACOS)); then
+    systemctl --user disable --now "$1" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "$1" >/dev/null 2>&1 || true
+    return
+  fi
+  local plist
+  plist="$(unit_plist "$1")"
+  launchd_unload "$1"
+  [[ ! -f "$plist" ]] || rm -- "${plist:?}"
+  [[ "$1" != lantern ]] || unit_stop lantern-editor
+}
+
+unit_restart() { # unit
+  if ((MACOS)); then unit_start "$1"; else systemctl --user restart "$1"; fi
+}
+
 # ---------- helpers ----------
 
 die() { printf 'lantern: %s\n' "$*" >&2; exit 1; }
@@ -37,7 +162,11 @@ caddy_bin() { command -v caddy 2>/dev/null || true; }
 
 host_addr() {
   local ip
-  ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  if ((MACOS)); then # first Ethernet/Wi-Fi address: the default route may be a VPN's
+    ip="$(ifconfig | awk '/^[a-z]/ { i = $1 } !ip && i ~ /^en/ && $1 == "inet" { ip = $2 } END { print ip }')"
+  else
+    ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  fi
   printf '%s' "${ip:-localhost}"
 }
 
@@ -53,8 +182,6 @@ public_url() {
 valid_name() { [[ "$1" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]; }
 
 name_taken() { [[ -e "$SITES/$1" || -L "$SITES/$1" || -e "$APPS/$1" ]]; }
-
-unit_active() { systemctl --user is-active --quiet "$1" 2>/dev/null; }
 
 # KEY's value in an app's app.env (empty if missing).
 app_var() { # dir, key
@@ -116,9 +243,15 @@ app_dirs() {
   return 0
 }
 
-listening_ports() { ss -Htln 2>/dev/null | awk '{ sub(/.*:/, "", $4); print $4 }'; }
+listening_ports() {
+  if ((MACOS)); then # lsof would hide other users' ports
+    netstat -anp tcp | awk '$6 == "LISTEN" { sub(/.*\./, "", $4); print $4 }'
+  else
+    ss -Htln 2>/dev/null | awk '{ sub(/.*:/, "", $4); print $4 }'
+  fi
+}
 
-port_listening() { listening_ports | grep -qx "$1"; }
+port_listening() { listening_ports | grep -x "$1" >/dev/null; }
 
 next_free_port() { # min, max
   local used p d
@@ -144,7 +277,7 @@ validate() {
 version_ge() { [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n 1)" == "$2" ]]; }
 
 # "deploy-notes" -> "Deploy notes"
-title_for() { local t="${1//-/ }"; printf '%s' "${t^}"; }
+title_for() { local t="${1//-/ }"; printf '%s%s' "$(tr '[:lower:]' '[:upper:]' <<<"${t:0:1}")" "${t:1}"; }
 
 # Stub README with frontmatter: the landing page shows its title and description.
 write_readme() { # file, name
@@ -162,7 +295,8 @@ set_local() { # key, value
   local f="$LANTERN_ROOT/lantern.env"
   [[ -f "$f" ]] || printf '# Local lantern settings (gitignored).\n' > "$f"
   if grep -q "^$1=" "$f"; then
-    sed -i "s|^$1=.*|$1=$2|" "$f"
+    sed "s|^$1=.*|$1=$2|" "$f" > "$f.tmp"
+    mv "$f.tmp" "$f"
   else
     printf '%s=%s\n' "$1" "$2" >> "$f"
   fi
@@ -202,19 +336,23 @@ link_tool() { # target, link
 
 # What linking a folder would put on the LAN: file count, size, risky-looking files.
 scan_exposure() { # dir
-  local dir=$1 files risky links
+  local dir=$1 files size risky links f
   local -a prune=( \( -name '.*' -o -name node_modules -o -name __pycache__ \) -prune -o )
-  files="$(find "$dir" -mindepth 1 "${prune[@]}" -type f -print | wc -l)"
-  printf 'exposes %s file(s), %s, under %s\n' "$files" \
-    "$(du -sh --exclude='.?*' --exclude=node_modules --exclude=__pycache__ "$dir" 2>/dev/null | cut -f1)" "$dir"
+  files="$(find "$dir" -mindepth 1 "${prune[@]}" -type f -print | wc -l | tr -d ' ')"
+  if ((MACOS)); then
+    size="$(du -sh -I '.?*' -I node_modules -I __pycache__ "$dir" 2>/dev/null | awk '{ print $1 }')"
+  else
+    size="$(du -sh --exclude='.?*' --exclude=node_modules --exclude=__pycache__ "$dir" 2>/dev/null | cut -f1)"
+  fi
+  printf 'exposes %s file(s), %s, under %s\n' "$files" "$size" "$dir"
   echo "  (dotfiles, node_modules/ and __pycache__/ stay hidden)"
-  risky="$(find "$dir" -mindepth 1 "${prune[@]}" -type f \( \
+  risky="$(cd "$dir" && find . -mindepth 1 "${prune[@]}" -type f \( \
       -iname '*.pem' -o -iname '*.key' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.jks' \
       -o -iname '*.keystore' -o -iname '*.kdbx' -o -iname 'id_rsa*' -o -iname 'id_ed25519*' \
       -o -iname 'id_ecdsa*' -o -iname '*.env' -o -iname '*.tfstate' -o -iname '*.tfvars' \
       -o -iname 'kubeconfig*' -o -iname '*.ovpn' -o -iname '*.sqlite' -o -iname '*.sqlite3' -o -iname '*.db' \
       -o \( \( -iname '*secret*' -o -iname '*credential*' -o -iname '*token*' -o -iname '*passw*' \) \
-            ! -iname '*.md' ! -iname '*.html' \) \) -printf '%P\n' | sort)"
+            ! -iname '*.md' ! -iname '*.html' \) \) -print | sed 's|^\./||' | sort)"
   if [[ -n "$risky" ]]; then
     echo "risky-looking files (would be readable on the LAN):"
     printf '%s\n' "$risky" | head -n 25 | sed 's/^/  /'
@@ -228,7 +366,8 @@ scan_exposure() { # dir
     echo "files with credentials in a URL (scheme://user:password@host):"
     printf '%s\n' "$risky" | head -n 25 | sed 's/^/  /'
   fi
-  links="$(find "$dir" -mindepth 1 "${prune[@]}" -type l -printf '%P -> %l\n' | head -n 10)"
+  links="$(cd "$dir" && find . -mindepth 1 "${prune[@]}" -type l -print | head -n 10 |
+    while IFS= read -r f; do printf '%s -> %s\n' "${f#./}" "$(readlink "$f")"; done)"
   if [[ -n "$links" ]]; then
     echo "symlinks inside (followed when served):"
     printf '%s\n' "$links" | sed 's/^/  /'
@@ -429,11 +568,13 @@ EOF
     [[ "$upstream" == 127.0.0.1:* ]] || snippet=lantern-proxy arg=$upstream host="{upstream_hostport}"
   fi
   if [[ "$mount" == own ]]; then
+    local badge_host=$host
+    [[ "$host" != "{hostport}" ]] || badge_host="{host}:$lan"
     cat > "$dir/route.caddy" <<EOF
 # On lantern's main port: /$name/ redirects to port $lan, where the app is served
 # (port.caddy), and HEAD /_status/$name feeds the landing page's up/down badge.
 # See the lantern-own-port snippet in the Caddyfile.
-import lantern-own-port $name $lan $upstream ${host/#\{hostport\}/\{host\}:$lan}
+import lantern-own-port $name $lan $upstream $badge_host
 EOF
     cat > "$dir/port.caddy" <<EOF
 # Serves $to_what on its own port $lan, at "/" (see lantern-own-port-site in the Caddyfile).
@@ -464,7 +605,7 @@ EOF
     process)
       cat > "$dir/run.sh" <<EOF
 #!/usr/bin/env bash
-# Started by lantern-app@$name.service with PORT (from app.env), APP_NAME and
+# Started as the unit lantern-app@$name with PORT (from app.env), APP_NAME and
 # BASE_PATH=$base_path in the environment. Listen on 127.0.0.1:\$PORT.
 #
 $prefix_note
@@ -482,14 +623,14 @@ EOF
     tunnel)
       cat > "$dir/run.sh" <<EOF
 #!/usr/bin/env bash
-# Started by lantern-app@$name.service: an ssh tunnel from 127.0.0.1:\$PORT through
+# Started as the unit lantern-app@$name: an ssh tunnel from 127.0.0.1:\$PORT through
 # \$TUNNEL_VIA to \$TUNNEL_TO (all three in app.env).
 #
 $prefix_note
 #
 # The unit has no terminal and no ssh-agent, so key login must work without a prompt:
 #   ssh -o BatchMode=yes $via true
-# ~/.ssh/config applies. When the link dies, ServerAlive* makes ssh exit and systemd
+# ~/.ssh/config applies. When the link dies, ServerAlive* makes ssh exit and the unit
 # starts it again.
 set -euo pipefail
 exec ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o StrictHostKeyChecking=accept-new \\
@@ -511,7 +652,7 @@ EOF
     cmd_reload >/dev/null &&
       if [[ -n "$lan" ]]; then echo "caddy reloaded: port $lan and /$name/ are routed"; else echo "caddy reloaded: /$name/ is routed"; fi
   fi
-  local enable="systemctl --user enable --now lantern-app@$name"
+  local enable="lantern start $name"
   case "$kind" in
     process) printf '\nnext:\n  1. edit apps/%s/run.sh to start your server on $PORT\n  2. %s\n' "$name" "$enable" ;;
     tunnel) printf '\nnext:\n  1. ssh -o BatchMode=yes %s true   must work without a prompt (else ssh-copy-id)\n  2. %s\n' "$via" "$enable" ;;
@@ -548,8 +689,7 @@ cmd_rm_app() {
   if [[ -n "$extra" ]] && ((!force)); then
     die "apps/$name has files add-app didn't create:$extra (move them out, or pass --force)"
   fi
-  systemctl --user disable --now "lantern-app@$name" >/dev/null 2>&1 || true
-  systemctl --user reset-failed "lantern-app@$name" >/dev/null 2>&1 || true
+  unit_stop "lantern-app@$name"
   rm -rf -- "$dir"
   if [[ "$kind" == proxy ]]; then echo "removed apps/$name"; else echo "removed apps/$name (unit stopped and disabled)"; fi
   if unit_active lantern; then
@@ -583,11 +723,11 @@ cmd_check() {
       ok "proxies to $(app_upstream "$d") (lantern doesn't run it)"
     else
       port="$(app_port "$d")"
-      state="$(systemctl --user is-active "lantern-app@$name" 2>/dev/null || true)"
+      state="$(unit_state "lantern-app@$name")"
       if [[ -n "$port" ]] && port_listening "$port"; then
         ok "listening on $port (unit: ${state:-unknown})$([[ "$kind" != tunnel ]] || echo ", ssh tunnel to $(app_var "$d" TUNNEL_TO)")"
       else
-        fail "nothing listening on ${port:-?} (unit: ${state:-unknown}; journalctl --user -u lantern-app@$name)"
+        fail "nothing listening on ${port:-?} (unit: ${state:-unknown}; lantern logs $name)"
         [[ "$kind" != tunnel ]] ||
           echo "    the tunnel needs key login without a prompt: ssh -o BatchMode=yes $(app_var "$d" TUNNEL_VIA) true"
       fi
@@ -624,7 +764,7 @@ cmd_check() {
   # The page's URL path. Apps may redirect (to a login page, say): follow, then check there.
   local page="$prefix/$sub" out code ctype eff body shown follow=()
   ((app)) && follow=(-L --max-redirs 5)
-  out="$(curl -s --noproxy '*' "${follow[@]}" --max-time 15 -w '\n%{http_code}|%{content_type}|%{url_effective}' "$base$page" || true)"
+  out="$(curl -s --noproxy '*' ${follow[@]+"${follow[@]}"} --max-time 15 -w '\n%{http_code}|%{content_type}|%{url_effective}' "$base$page" || true)"
   IFS='|' read -r code ctype eff <<<"$(tail -n 1 <<<"$out")"
   body="$(sed '$d' <<<"$out")"
   shown=$page
@@ -720,7 +860,7 @@ cmd_list() {
     any=1
     name="$(basename "$e")"
     port="$(app_port "$e")" lan="$(lan_port "$e")" kind="$(app_kind "$e")" extra=""
-    state="$(systemctl --user is-active "lantern-app@$name" 2>/dev/null || true)"
+    state="$(unit_state "lantern-app@$name")"
     case "$kind" in
       tunnel) extra="ssh tunnel to $(app_var "$e" TUNNEL_TO) via $(app_var "$e" TUNNEL_VIA)" ;;
       proxy) port="-" state="-" extra="proxy to $(app_upstream "$e")" ;;
@@ -737,12 +877,85 @@ cmd_list() {
 
 cmd_reload() {
   validate || die "Caddyfile is invalid; not reloading"
-  if unit_active lantern; then
-    systemctl --user reload lantern
-    echo "reloaded"
-  else
-    echo "config is valid; lantern.service is not running (systemctl --user start lantern)"
+  if ! unit_active lantern; then
+    echo "config is valid; lantern is not running (lantern start)"
+    return 0
   fi
+  if ((MACOS)); then # what ExecReload does in lantern.service
+    "$(caddy_bin)" reload --config "$LANTERN_ROOT/Caddyfile" --adapter caddyfile --force >/dev/null 2>&1 ||
+      die "caddy did not take the new config (lantern logs)"
+  else
+    systemctl --user reload lantern
+  fi
+  echo "reloaded"
+}
+
+# The unit a start/stop/restart/logs argument names: an app, or lantern itself without one.
+unit_arg() { # command, [app]
+  [[ $# -le 2 ]] || die "usage: lantern $1 [<app>]"
+  [[ -n "${2:-}" ]] || { echo lantern; return; }
+  [[ "$2" != */* && -d "$APPS/$2" ]] || die "no app named '$2'"
+  [[ "$(app_kind "$APPS/$2")" != proxy ]] || die "'$2' is a proxy: lantern doesn't run it"
+  echo "lantern-app@$2"
+}
+
+cmd_start() {
+  local unit
+  unit="$(unit_arg start "$@")"
+  unit_start "$unit"
+  echo "started $unit (and at every login)"
+}
+
+cmd_stop() {
+  local unit
+  unit="$(unit_arg stop "$@")"
+  unit_stop "$unit"
+  echo "stopped $unit (it stays stopped until: lantern start${1:+ $1})"
+}
+
+cmd_restart() {
+  local unit
+  unit="$(unit_arg restart "$@")"
+  unit_restart "$unit"
+  echo "restarted $unit"
+}
+
+cmd_logs() {
+  local unit follow="" a args=()
+  for a in "$@"; do
+    if [[ "$a" == -f ]]; then follow=-f; else args+=("$a"); fi
+  done
+  unit="$(unit_arg logs ${args[@]+"${args[@]}"})"
+  if ((!MACOS)); then
+    journalctl --user -u "$unit" -n 50 --no-pager $follow
+    return
+  fi
+  [[ -f "$LOG_DIR/$unit.log" ]] || die "no log yet for $unit ($LOG_DIR/$unit.log)"
+  tail -n 50 $follow "$LOG_DIR/$unit.log"
+}
+
+# What launchd runs for a unit (launchd/lantern.plist): the job of the Environment*, UMask
+# and ExecStart lines in systemd/*.service. lantern.env is already in the environment.
+cmd_run_unit() { # unit
+  local name
+  case "${1:-}" in
+    lantern) exec caddy run --config "$LANTERN_ROOT/Caddyfile" --adapter caddyfile ;;
+    lantern-editor)
+      umask 077
+      exec uv run --no-project python "$LANTERN_ROOT/server/editor.py"
+      ;;
+    lantern-app@*)
+      name="${1#lantern-app@}"
+      cd "$APPS/$name"
+      export APP_NAME="$name" BASE_PATH="/$name/"
+      set -a
+      # shellcheck source=/dev/null
+      . ./app.env
+      set +a
+      exec ./run.sh
+      ;;
+    *) die "_run is for launchd; see: lantern start" ;;
+  esac
 }
 
 cmd_install() {
@@ -762,8 +975,12 @@ cmd_install() {
   version_ge "$ver" "$MIN_CADDY" || die "caddy $ver is too old; need >= $MIN_CADDY"
   [[ "$LANTERN_ROOT" =~ [[:space:]] ]] && die "LANTERN_ROOT must not contain spaces: $LANTERN_ROOT"
 
+  [[ -z "$port" ]] || { [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 1024 && port <= 65535)); } || die "bad port: $port"
+  # Something else on the port would leave Caddy crash-looping.
+  if port_listening "${port:-$LANTERN_PORT}" && ! { unit_active lantern && [[ "${port:-$LANTERN_PORT}" == "$LANTERN_PORT" ]]; }; then
+    die "port ${port:-$LANTERN_PORT} is already in use; pick another: lantern install --port N"
+  fi
   if [[ -n "$port" ]]; then
-    [[ "$port" =~ ^[0-9]+$ ]] && ((port >= 1024 && port <= 65535)) || die "bad port: $port"
     set_local LANTERN_PORT "$port"
     LANTERN_PORT=$port
     echo "wrote lantern.env (LANTERN_PORT=$port)"
@@ -772,24 +989,34 @@ cmd_install() {
   validate || die "Caddyfile is invalid; not installing"
 
   mkdir -p "$UNIT_DIR"
-  for f in lantern.service lantern-app@.service lantern-editor.service; do
-    sed -e "s|@LANTERN_ROOT@|$LANTERN_ROOT|g" -e "s|@CADDY@|$caddy|g" -e "s|@UV@|$uv_path|g" \
-      "$LANTERN_ROOT/systemd/$f" > "$UNIT_DIR/$f"
+  while read -r f; do
+    render_unit "$f" > "$UNIT_DIR/$f"
     echo "installed $UNIT_DIR/$f"
-  done
-  systemctl --user daemon-reload
+  done < <(unit_files)
+  ((MACOS)) || systemctl --user daemon-reload
   link_tool "$LANTERN_ROOT/bin/lantern" "$BIN_LINK"
   link_tool "$LANTERN_ROOT/skill" "$SKILL_LINK"
 
+  [[ ":$PATH:" == *":$(dirname "$BIN_LINK"):"* ]] || echo "note: $(dirname "$BIN_LINK") is not on your PATH"
+
   if unit_active lantern; then
-    systemctl --user restart lantern
-    echo "restarted lantern.service"
+    unit_restart lantern
+    echo "restarted lantern"
   else
-    systemctl --user enable --now lantern
-    echo "enabled and started lantern.service"
+    unit_start lantern
+    echo "enabled and started lantern"
   fi
 
-  if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != "yes" ]]; then
+  if ((MACOS)); then
+    # launchctl returns before Caddy is up (systemd waits: Type=notify).
+    local i
+    for ((i = 0; i < 50; i++)); do
+      port_listening "$LANTERN_PORT" && break
+      sleep 0.2
+    done
+    port_listening "$LANTERN_PORT" || die "Caddy did not start listening on $LANTERN_PORT (lantern logs)"
+    echo "lantern runs while you are logged in, and starts again at login"
+  elif [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" != "yes" ]]; then
     echo
     echo "lantern stops when you log out. To keep it running:  loginctl enable-linger $USER"
   fi
@@ -818,29 +1045,31 @@ cmd_doctor() {
   echo "Service"
   local f uv_path
   uv_path="$(command -v uv || true)"
-  for f in lantern.service lantern-app@.service lantern-editor.service; do
+  while read -r f; do
     if [[ ! -f "$UNIT_DIR/$f" ]]; then
       fail "$f not installed; run bin/lantern install"
-    elif cmp -s <(sed -e "s|@LANTERN_ROOT@|$LANTERN_ROOT|g" -e "s|@CADDY@|$caddy|g" -e "s|@UV@|$uv_path|g" "$LANTERN_ROOT/systemd/$f") "$UNIT_DIR/$f"; then
+    elif cmp -s <(render_unit "$f") "$UNIT_DIR/$f"; then
       ok "$f installed"
     else
-      warn "$f differs from systemd/$f; run bin/lantern install"
+      warn "$f is out of date; run bin/lantern install"
     fi
-  done
-  if unit_active lantern; then ok "lantern.service running"; else fail "lantern.service not running (journalctl --user -u lantern)"; fi
+  done < <(unit_files)
+  if unit_active lantern; then ok "lantern running"; else fail "lantern not running (lantern logs)"; fi
   if [[ -n "$uv_path" ]]; then ok "uv installed ($uv_path)"; else fail "uv is required for README editing"; fi
   if unit_active lantern-editor; then
-    ok "lantern-editor.service running"
+    ok "lantern-editor running"
   else
-    fail "lantern-editor.service not running (journalctl --user -u lantern-editor)"
+    fail "lantern-editor not running ($( ((MACOS)) && echo "$LOG_DIR/lantern-editor.log" || echo "journalctl --user -u lantern-editor"))"
   fi
   if curl -fsS --max-time 3 "http://127.0.0.1:$LANTERN_PORT/_editor/health" >/dev/null 2>&1; then
     ok "README editor reachable through Caddy"
   else
     fail "README editor unavailable (run bin/lantern install to refresh the units)"
   fi
-  if systemctl --user is-enabled --quiet lantern 2>/dev/null; then ok "lantern.service enabled"; else warn "lantern.service not enabled (won't start at boot)"; fi
-  if [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" == "yes" ]]; then
+  if unit_enabled lantern; then ok "lantern enabled"; else warn "lantern not enabled (won't start by itself: lantern start)"; fi
+  if ((MACOS)); then
+    : # no linger: LaunchAgents always stop at logout
+  elif [[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" == "yes" ]]; then
     ok "linger enabled"
   else
     warn "linger disabled: lantern stops at logout (loginctl enable-linger $USER)"
@@ -852,6 +1081,9 @@ cmd_doctor() {
     if [[ "$code" == 200 ]]; then ok "GET / → 200"; else fail "GET / → ${code:-no response}"; fi
   else
     fail "nothing listening on port $LANTERN_PORT"
+  fi
+  if ((MACOS)) && [[ "$(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate 2>/dev/null)" == *enabled* ]]; then
+    warn "the macOS firewall is on: allow incoming connections for $caddy (System Settings → Network → Firewall)"
   fi
   if grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf; then
     warn "ufw is enabled: make sure the LAN may reach port $LANTERN_PORT (and $LAN_PORT_MIN-$LAN_PORT_MAX for apps on their own port), e.g. sudo ufw allow from <lan-subnet> to any port $LANTERN_PORT proto tcp"
@@ -931,7 +1163,7 @@ cmd_doctor() {
       ok "$name: proxies to $up (lantern doesn't run it)"
       continue
     fi
-    state="$(systemctl --user is-active "lantern-app@$name" 2>/dev/null || true)"
+    state="$(unit_state "lantern-app@$name")"
     if [[ "$state" == active ]]; then
       if [[ -n "$port" ]] && ! port_listening "$port"; then
         warn "$name: running but nothing listening on $port$([[ "$kind" != tunnel ]] || echo " (ssh tunnel not up yet?)")"
@@ -939,7 +1171,7 @@ cmd_doctor() {
         ok "$name: running on $port$([[ "$kind" != tunnel ]] || echo ", ssh tunnel to $(app_var "$d" TUNNEL_TO)")"
       fi
     else
-      warn "$name: not running (systemctl --user enable --now lantern-app@$name)"
+      warn "$name: not running (lantern start $name)"
     fi
   done < <(app_dirs)
   ((na)) || ok "no apps"
@@ -977,14 +1209,16 @@ usage: lantern <command> [args]
                            renders, same-origin links on it resolve
   list                     sites (-> targets) and apps (port, status, tunnel/proxy, own port)
   content                  print the content repo path (creates it on first use)
+  start | stop | restart [<app>]
+                           an app's unit, or lantern itself; started units come back at login
+  logs [<app>] [-f]        its last 50 log lines; -f follows
   reload                   validate the Caddyfile, then reload Caddy
   doctor                   check caddy, service, port, links and apps
-  install [--port N]       install/refresh the systemd user units, link ~/.local/bin/lantern and
-                           the Claude skill, start lantern
+  install [--port N]       install/refresh lantern's units, link ~/.local/bin/lantern and the
+                           Claude skill, start lantern
 
-An app (not a proxy) runs as the systemd user unit lantern-app@<name>:
-  systemctl --user restart lantern-app@<name>     restart it, e.g. after editing its config
-  journalctl --user -u lantern-app@<name> -n 50   its recent log
+An app (not a proxy) runs as the unit lantern-app@<name>: a systemd user unit on Linux, a
+LaunchAgent on macOS.
 EOF
 }
 
@@ -1001,6 +1235,11 @@ case "$cmd" in
   check) cmd_check "$@" ;;
   list | ls) cmd_list "$@" ;;
   content) cmd_content "$@" ;;
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  restart) cmd_restart "$@" ;;
+  logs) cmd_logs "$@" ;;
+  _run) cmd_run_unit "$@" ;;
   reload) cmd_reload "$@" ;;
   doctor) cmd_doctor "$@" ;;
   install) cmd_install "$@" ;;

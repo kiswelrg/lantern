@@ -40,8 +40,8 @@ Name the job, then read its section before the survey. One request can hold seve
 
 ## Rules
 
-- **CLI for mechanics.** Symlinks in `sites/`, the app scaffold, ports, routes and reloads go
-  through `lantern`. In `apps/<name>/` you write only `README.md`, and `run.sh` for a
+- **CLI for mechanics.** Symlinks in `sites/`, the app scaffold, ports, routes, starting and
+  stopping apps, and reloads go through `lantern`, which works the same on Linux and macOS. In `apps/<name>/` you write only `README.md`, and `run.sh` for a
   server. When the CLI can't do something the job needs, put that in the report.
 - **Exposure.** A linked folder is readable by anyone on the LAN; only dotfiles,
   `node_modules/` and `__pycache__/` are hidden. Link the narrowest folder that holds the

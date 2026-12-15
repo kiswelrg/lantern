@@ -1,6 +1,6 @@
 # lantern — written once. Adding a doc or an app must never require editing this file.
 #
-# Env (set by the systemd unit and by bin/lantern):
+# Env (set by lantern's unit and by bin/lantern):
 #   LANTERN_ROOT  absolute path of this repo (required)
 #   LANTERN_PORT  listen port (default 8080)
 #

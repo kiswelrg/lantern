@@ -3,7 +3,7 @@
 An app is anything lantern reverse-proxies. Lantern's `apps/<name>/` is a machine-local
 wrapper (gitignored): `app.env`, `route.caddy`, `README.md` (landing card: `title`,
 `description`), plus `run.sh` when something runs and `port.caddy` for an app on its own
-port. The systemd user unit `lantern-app@<name>` runs `run.sh` from that folder with
+port. The unit `lantern-app@<name>` (systemd; a LaunchAgent on macOS) runs `run.sh` from that folder with
 `PORT`, `APP_NAME` and `BASE_PATH=/<name>/` set (`/` on its own port).
 `$LANTERN_ROOT/apps/_example-app/` is a working example.
 
@@ -112,13 +112,13 @@ host: when lantern.env sets a proxy, say which way the upstream will go.
 2. Server: write `apps/<name>/run.sh` (keep its header comment, `set -euo pipefail`, `cd` to
    the app, `exec` the server). Tunnel and proxy: leave `run.sh` as written. Every kind: fill
    `title`/`description` in `apps/<name>/README.md`.
-3. Server and tunnel: `systemctl --user enable --now lantern-app@<name>`. A first start can
+3. Server and tunnel: `lantern start <name>`. A first start can
    take minutes while uv installs dependencies: re-run `lantern check <name>` until the app
-   answers, and read `journalctl --user -u lantern-app@<name> -n 50` when it doesn't. Units
+   answers, and read `lantern logs <name>` when it doesn't. Units
    don't see the shell's environment: a start stuck on `Downloading …` while the shell has
    `HTTPS_PROXY` set means those proxy variables belong in `$LANTERN_ROOT/lantern.env`
    (`lantern doctor` flags it); add them in the proposal, then
-   `systemctl --user restart lantern-app@<name>`. A tunnel that won't come up is almost
+   `lantern restart <name>`. A tunnel that won't come up is almost
    always key login: `ssh -o BatchMode=yes <ssh-host> true`.
 4. `lantern check <name>`: a `401` (the app's own login) counts as answering.
 5. `lantern rm-app <name>` undoes it all (unit stopped and disabled, wrapper removed).

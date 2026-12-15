@@ -6,8 +6,8 @@
 #
 # The throwaway run copies lantern (Caddyfile, _shared, bin, the example site and
 # app) into a temp dir, serves it on port 18080 (admin 12019) and runs the CLI
-# there, cut off from systemd: the real sites/, apps/, content repo and units are
-# never touched. Against a running instance it adds a temporary sites/_smoke
+# there, cut off from systemd (on macOS: with launchd labels and plists of its own): the
+# real sites/, apps/, content repo and units are never touched. Against a running instance it adds a temporary sites/_smoke
 # symlink. Either way the example app is started if nothing listens on its port.
 set -euo pipefail
 
@@ -16,9 +16,12 @@ BASE="${1:-}"
 TMP="$(mktemp -d)"
 ROOT="$SRC"
 PIDS=()
+MACOS=0
+[[ "$(uname -s)" == Darwin ]] && MACOS=1
 cleanup() {
   local p
-  for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+  if ((MACOS)) && [[ -d "$TMP/root/apps/smoke-unit" ]]; then lantern stop smoke-unit >/dev/null 2>&1 || true; fi
+  for p in ${PIDS[@]+"${PIDS[@]}"}; do kill "$p" 2>/dev/null || true; done
   rm -f "$ROOT/sites/_smoke" "$ROOT/sites/_smoke-files"
   rm -rf "$TMP"
 }
@@ -35,7 +38,7 @@ if [[ -z "$BASE" ]]; then
   command -v caddy >/dev/null || { echo "caddy not on PATH" >&2; exit 1; }
   ROOT="$TMP/root"
   mkdir -p "$ROOT/sites" "$ROOT/apps"
-  cp -a "$SRC/Caddyfile" "$SRC/_shared" "$SRC/bin" "$SRC/systemd" "$SRC/server" "$SRC/tests" "$ROOT/"
+  cp -a "$SRC/Caddyfile" "$SRC/_shared" "$SRC/bin" "$SRC/systemd" "$SRC/launchd" "$SRC/server" "$SRC/tests" "$ROOT/"
   cp -a "$SRC/sites/_example" "$ROOT/sites/"
   cp -a "$SRC/apps/_example-app" "$ROOT/apps/"
   export LANTERN_ROOT="$ROOT" LANTERN_PORT=18080 LANTERN_ADMIN_PORT=12019 LANTERN_CONTENT="$TMP/content"
@@ -52,7 +55,7 @@ fi
 BASE="${BASE%/}"
 
 APP_PORT="$(sed -n 's/^PORT=//p' "$ROOT/apps/_example-app/app.env")"
-if ! ss -Htln | awk '{print $4}' | grep -q ":$APP_PORT\$"; then
+if ! curl -s --noproxy '*' -o /dev/null "http://127.0.0.1:$APP_PORT/"; then
   (cd "$ROOT/apps/_example-app" && PORT="$APP_PORT" APP_NAME=_example-app exec ./run.sh) >"$TMP/app.log" 2>&1 &
   PIDS+=($!)
   wait_for "http://127.0.0.1:$APP_PORT/" || { cat "$TMP/app.log" >&2; exit 1; }
@@ -136,9 +139,12 @@ check "app badge route answers HEAD"           bash -c "[[ \$(curl -s -o /dev/nu
 if [[ -n "${THROWAWAY:-}" ]]; then
   check "README saves, history, restrictions and unspoofable IP through Caddy" \
     env LANTERN_TEST_URL="$BASE" uv run --no-project python "$ROOT/tests/test_editor.py" CaddyEditorTests
-  # The CLI of the temp copy, with no systemd user bus: units look stopped and
-  # nothing reloads the real lantern.
-  lantern() { env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$TMP/nobus" "$ROOT/bin/lantern" "$@"; }
+  # The CLI of the temp copy, with no systemd user bus (macOS: its own launchd labels):
+  # units look stopped and nothing reloads the real lantern.
+  lantern() {
+    env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$TMP/nobus" LANTERN_LAUNCHD_DIR="$TMP/agents" \
+      "$ROOT/bin/lantern" "$@"
+  }
   caddy_reload() { caddy reload --config "$ROOT/Caddyfile" --adapter caddyfile --address "localhost:$LANTERN_ADMIN_PORT"; }
 
   # new-site / content repo
@@ -236,14 +242,17 @@ http.server.HTTPServer((sys.argv[1], int(sys.argv[2])), H).serve_forever()' "$@"
   check "check passes for an own-port app"       lantern check smoke-own
 
   # add-proxy: a service elsewhere (127.0.0.2 stands in: loopback, never via HTTP_PROXY,
-  # but not 127.0.0.1, so lantern treats it as remote); nothing runs under lantern
-  echo_host 127.0.0.2 18301
+  # but not 127.0.0.1, so lantern treats it as remote); nothing runs under lantern.
+  # macOS has no 127.0.0.2, so there it is this machine's own LAN address.
+  ELSEWHERE=127.0.0.2
+  ((!MACOS)) || ELSEWHERE="$(ifconfig | awk '/^[a-z]/ { i = $1 } !ip && i ~ /^en/ && $1 == "inet" { ip = $2 } END { print ip }')"
+  echo_host "$ELSEWHERE" 18301
   check "add-proxy refuses an https upstream"    not lantern add-proxy smoke-bad https://example.com:443
-  lantern add-proxy smoke-proxy http://127.0.0.2:18301/ >/dev/null
-  check "add-proxy uses the proxy snippet"       grep -qx 'import lantern-proxy smoke-proxy 127.0.0.2:18301' "$ROOT/apps/smoke-proxy/route.caddy"
+  lantern add-proxy smoke-proxy http://$ELSEWHERE:18301/ >/dev/null
+  check "add-proxy uses the proxy snippet"       grep -qx "import lantern-proxy smoke-proxy $ELSEWHERE:18301" "$ROOT/apps/smoke-proxy/route.caddy"
   check "add-proxy writes no run.sh"             test ! -e "$ROOT/apps/smoke-proxy/run.sh"
   caddy_reload >/dev/null 2>&1 || echo "caddy reload failed" >&2
-  check "remote upstream gets its own Host"      has /smoke-proxy/x host=127.0.0.2:18301
+  check "remote upstream gets its own Host"      has /smoke-proxy/x "host=$ELSEWHERE:18301"
   check "landing page marks a proxied app"       has / 'class="dot remote"'
   check "check passes for a proxy app"           lantern check smoke-proxy
   check "rm-app removes a proxy app"             lantern rm-app smoke-proxy
@@ -292,6 +301,38 @@ http.server.HTTPServer((sys.argv[1], int(sys.argv[2])), H).serve_forever()' "$@"
   check "rm-app removes an own-port app"         lantern rm-app smoke-own
   caddy_reload >/dev/null 2>&1 || echo "caddy reload failed" >&2
   check "its own port is closed after reload"    not curl -s -o /dev/null "http://127.0.0.1:$OLAN/"
+
+  # macOS: one app through real launchd, under labels of this test's own
+  if ((MACOS)); then
+    lantern add-app smoke-unit >/dev/null
+    UPORT="$(envvar smoke-unit PORT)"
+    cat >"$ROOT/apps/smoke-unit/run.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p www
+echo "$APP_NAME $BASE_PATH $PORT" >www/index.html
+exec uv run --no-project python -m http.server "$PORT" --bind 127.0.0.1 --directory www
+EOF
+    listed() { lantern list | grep -E "^  $1 .* $2( |\$)"; }
+    up() { wait_for "http://127.0.0.1:$UPORT/"; }
+    unit_pid() { launchctl print "gui/$(id -u)/agents.lantern-app@smoke-unit" | awk '$1 == "pid" { print $3; exit }'; }
+    check "an app not started is listed inactive"  listed smoke-unit inactive
+    check "start runs the app"                     lantern start smoke-unit
+    check "the started app answers"                up
+    check "run.sh gets APP_NAME, BASE_PATH, PORT"  bash -c "curl -s http://127.0.0.1:$UPORT/ | grep -qx 'smoke-unit /smoke-unit/ $UPORT'"
+    check "a started app is listed active"         listed smoke-unit active
+    check "logs shows the app's output"            bash -c "grep -q 'GET / HTTP' '$TMP/agents/lantern-app@smoke-unit.log'"
+    OLDPID="$(unit_pid)"
+    kill -9 "$OLDPID"
+    restarted() { local i; for i in $(seq 60); do [[ -n "$(unit_pid)" && "$(unit_pid)" != "$OLDPID" ]] && up && return 0; sleep 0.2; done; return 1; }
+    check "a crashed app is started again"         restarted
+    OLDPID="$(unit_pid)"
+    check "restart"                                lantern restart smoke-unit
+    check "restart replaces the process"           restarted
+    check "rm-app stops the app"                   lantern rm-app smoke-unit --force
+    check "rm-app removes its LaunchAgent"         test ! -e "$TMP/agents/agents.lantern-app@smoke-unit.plist"
+    check "its port is closed"                     not curl -s -o /dev/null "http://127.0.0.1:$UPORT/"
+  fi
 fi
 
 echo "$pass passed, $failed failed ($BASE)"

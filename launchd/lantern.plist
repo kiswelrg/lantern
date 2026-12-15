@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- lantern on macOS: one template for every unit (lantern, lantern-editor, lantern-app@NAME),
+     the counterpart of systemd/*.service. `bin/lantern` fills in the @…@ values and writes the
+     copy in ~/Library/LaunchAgents/. Edit this file, not the installed copy.
+     launchd has no EnvironmentFile and no template units, so it starts `lantern _run UNIT`,
+     which reads lantern.env / app.env and execs the real program. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>@LABEL@</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>@LANTERN_ROOT@/bin/lantern</string>
+		<string>_run</string>
+		<string>@UNIT@</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>@LANTERN_ROOT@</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- Agents start with a minimal PATH; include where caddy and uv were found. -->
+		<key>PATH</key>
+		<string>@PATH@</string>
+	</dict>
+	<!-- Start at login; restart after a crash, not after a clean exit (Restart=on-failure). -->
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>3</integer>
+	<key>ExitTimeOut</key>
+	<integer>5</integer>
+	<!-- A server, not housekeeping: no background CPU and I/O throttling. -->
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>StandardOutPath</key>
+	<string>@LOG@</string>
+	<key>StandardErrorPath</key>
+	<string>@LOG@</string>
+</dict>
+</plist>

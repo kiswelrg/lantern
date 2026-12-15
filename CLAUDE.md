@@ -1,7 +1,7 @@
 # lantern — context for Claude Code
 
 ## What this is
-A single place on an Ubuntu machine on the **work LAN** that serves docs, READMEs,
+A single place on an Ubuntu machine (or a Mac) on the **work LAN** that serves docs, READMEs,
 instructions and showcases from many repos (long-lived and one-off), plus the
 occasional small web app, so colleagues can open them in a browser.
 
@@ -64,7 +64,8 @@ lantern/
 │                          #   it as ~/.claude/skills/lantern
 ├── tests/smoke.sh         # curl + CLI smoke tests (throwaway copy of lantern, or a URL)
 ├── lantern.env            # optional, gitignored: LANTERN_PORT, LANTERN_CONTENT, proxy vars (read by all units)
-├── systemd/
+├── launchd/lantern.plist  # macOS: one LaunchAgent template for every unit
+├── systemd/               # Linux
 │   ├── lantern.service          # runs caddy
 │   ├── lantern-app@.service     # template unit for all apps
 │   └── lantern-editor.service   # README saves and SQLite history
@@ -108,6 +109,13 @@ Mermaid also auto-loads when the body contains a ```` ```mermaid ```` block.
   so it can read files under `$HOME` directly. Requires `loginctl enable-linger $USER`.
   Port 80 is optional (system unit with `User=` + `CAP_NET_BIND_SERVICE`) — ask before doing it.
 - Site address must be `:PORT` / `http://` so Caddy does NOT attempt automatic HTTPS.
+- **macOS**: launchd runs the same units as LaunchAgents with the same names. Everything that
+  knows systemd from launchd is in the *services* section of `bin/lantern` (`unit_start`,
+  `unit_stop`, `unit_state`, …); docs and messages say `lantern start|stop|restart|logs`. A
+  change to `systemd/*.service` needs its counterpart in `launchd/lantern.plist` or `lantern _run`.
+- `bin/lantern` and the tests must run under macOS's bash 3.2 and BSD tools: no `${x^}`, no
+  `"${empty[@]}"` under `set -u` (use `${a[@]+"${a[@]}"}`), no backslashes in the replacement of
+  `${x/a/b}`, no `sed -i`, `find -printf`, `ss` or `hostname -I` outside a Linux branch.
 - App ports: allocate from `8101–8199` (where apps listen on 127.0.0.1) and, for `--own-port`,
   `8201–8299` (where Caddy serves them to the LAN); the CLI picks the next free one and writes
   `app.env`.
@@ -164,10 +172,16 @@ Mermaid also auto-loads when the body contains a ```` ```mermaid ```` block.
   downloads hang; they go in `lantern.env`, which every app unit reads) and a minimal PATH (uv
   may pick a different Python than your shell, so the shell's cached wheels don't apply).
 
+- **launchd**: no template units (each started app gets a plist) and no `EnvironmentFile`, so
+  agents run `lantern _run <unit>`, which sources `lantern.env`/`app.env` and execs the program.
+  `bootout` returns before the job is gone and `bootstrap` fails until it is: `launchd_unload`
+  waits. Agents can't read `~/Documents`, `~/Desktop` or `~/Downloads` (privacy protection).
+
 ## Verifying changes
 - `caddy validate --config Caddyfile` (with env vars set) before reloading; `bin/lantern reload` does this.
 - `tests/smoke.sh` runs the curl checks below on a throwaway copy of lantern (port 18080,
-  admin 12019), plus CLI tests there with systemd cut off; it never touches the real
+  admin 12019), plus CLI tests there with systemd cut off (macOS: an app
+  through real launchd, with `LANTERN_LAUNCHD_DIR` giving it its own labels); it never touches the real
   `sites/`, `apps/`, content repo or units.
 - `lantern check <name>` is the live check for one site or app (the skill's done-criterion).
 - `bin/lantern doctor` should check: caddy installed/running, port listening, broken symlinks,

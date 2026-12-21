@@ -41,6 +41,12 @@ Open `/my-tool/` on Lantern. Use relative URLs so the app works under that path.
 
 See the [example app](apps/_example-app/README.md) and [app guide](skill/apps.md) for routing, proxies, and tunnels.
 
+## Link to a section
+
+On any Markdown page, hover over a heading and click the `#` beside it: the link to that section is copied (on a touch screen the `#` is always there). Renaming the heading breaks links to it.
+
+For a spot between headings, select some text in Chrome or Edge, right-click and choose **Copy link to highlight**. That link works until the text changes.
+
 ## Edit a site's README
 
 Open a site's `README.md` and use **Edit** to make changes or **History** to review them. Anyone who can reach Lantern can edit the original file.

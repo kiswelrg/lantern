@@ -55,16 +55,68 @@
     sel.addRange(range);
   }
 
-  // Hover "#" links on headings that have ids (Caddy's markdown adds them).
+  // "#" links on headings that have ids (Caddy's markdown adds them): a click goes to
+  // the section and copies its full URL.
   function addAnchors() {
     document.querySelectorAll(".doc :is(h1, h2, h3, h4)[id]").forEach(function (h) {
       var a = document.createElement("a");
       a.className = "anchor";
-      a.href = "#" + h.id;
-      a.setAttribute("aria-label", "Link to this section");
+      a.href = "#" + (addTextId(h) || h.id);
+      a.title = "Copy link to this section";
+      a.setAttribute("aria-label", a.title);
       a.textContent = "#";
-      h.prepend(a);
+      a.addEventListener("click", function (e) {
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+        copyText(a.href).then(
+          function () { flashAnchor(a, "Copied"); },
+          function () { flashAnchor(a, "Copy it from the address bar"); }
+        );
+      });
+      h.append(a);
     });
+  }
+
+  function flashAnchor(a, text) {
+    a.dataset.flash = text;
+    setTimeout(function () { delete a.dataset.flash; }, 1500);
+  }
+
+  // Caddy's ids keep ASCII only, so a heading without any becomes "heading", "heading-1", …:
+  // numbered by position, they move when a heading is added above. Give those a second id
+  // made from their text. The first one stays, for links that already use it.
+  function addTextId(h) {
+    if (!/^heading(-\d+)?$/.test(h.id)) return "";
+    var slug = h.textContent.toLowerCase().replace(/[^\p{L}\p{M}\p{N}\s_-]/gu, "")
+      .trim().replace(/\s+/g, "-");
+    if (!/[^\x00-\x7f]/.test(slug)) return "";  // really called "Heading", or only symbols
+    var id = slug;
+    for (var n = 1; document.getElementById(id); n++) id = slug + "-" + n;
+    var target = document.createElement("span");
+    target.className = "anchor-target";
+    target.id = id;
+    h.prepend(target);
+    return id;
+  }
+
+  // The browser looks for the URL's #section before addTextId has run, and diagrams drawn
+  // later push it away: go there again. Not on reload or back, where the browser restores
+  // the reader's position, nor for a link to highlighted text (#:~:text=…).
+  function scrollToHash() {
+    var nav = performance.getEntriesByType("navigation")[0];
+    if (!nav || nav.type !== "navigate" || nav.name.indexOf(":~:") >= 0) return;
+    var id = location.hash.slice(1);
+    try { id = decodeURIComponent(id); } catch (e) { /* not encoded */ }
+    var target = id && document.getElementById(id);
+    if (target) target.scrollIntoView();
+  }
+
+  function scrollAfter(drawn) {
+    var moved = false;
+    ["wheel", "touchmove", "keydown", "mousedown"].forEach(function (type) {
+      addEventListener(type, function () { moved = true; }, { once: true, passive: true });
+    });
+    function again() { if (!moved) scrollToHash(); }
+    drawn.then(again, again);
   }
 
   // http(s) URLs written in code (inline or blocks) become links: click, Ctrl+click
@@ -123,6 +175,7 @@
   }
 
   // ```mermaid blocks -> diagrams, only when the page loaded vendor/mermaid.min.js.
+  // Returns mermaid's promise when there is something to draw.
   function renderMermaid() {
     if (!window.mermaid) return;
     var blocks = document.querySelectorAll("pre > code.language-mermaid");
@@ -135,7 +188,7 @@
     });
     var dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
     window.mermaid.initialize({ startOnLoad: false, theme: dark ? "dark" : "default" });
-    window.mermaid.run({ querySelector: "pre.mermaid" });
+    return window.mermaid.run({ querySelector: "pre.mermaid" });
   }
 
   // Elements with data-app-status="/_status/name" get an up/down badge. That route
@@ -166,10 +219,12 @@
   }
 
   function init() {
-    renderMermaid();
+    var drawn = renderMermaid();
     addCopyButtons();
     linkCodeUrls();
     addAnchors();
+    scrollToHash();
+    if (drawn) scrollAfter(drawn);
     checkApps();
     localTimes();
   }

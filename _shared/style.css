@@ -116,15 +116,36 @@ a:hover { text-decoration: underline; }
 .doc h4 { font-size: 1rem; }
 .doc h5, .doc h6 { font-size: 0.9rem; color: var(--fg-muted); }
 
+.doc .anchor-target { scroll-margin-top: 1rem; }
 .doc .anchor {
   position: absolute;
+  top: 0;
   left: -1.1em;
   padding-right: 0.3em;
   color: var(--fg-muted);
   opacity: 0;
   text-decoration: none;
 }
-.doc :is(h1, h2, h3, h4):hover .anchor { opacity: 1; }
+.doc :is(h1, h2, h3, h4):hover .anchor, .doc .anchor:focus-visible, .doc .anchor[data-flash] { opacity: 1; }
+.doc .anchor[data-flash]::after {
+  content: attr(data-flash);
+  position: absolute;
+  z-index: 1;
+  top: 100%;
+  left: 0;
+  font: 0.75rem var(--font-body);
+  white-space: nowrap;
+  padding: 0.2rem 0.55rem;
+  color: var(--ok);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+/* Touch screens: no hover, and no room in the margin. Show it after the heading. */
+@media (hover: none) {
+  .doc .anchor { position: relative; left: 0; padding: 0 0.3em; opacity: 0.6; }
+  .doc .anchor[data-flash]::after { left: auto; right: 0; }
+}
 
 .doc p, .doc ul, .doc ol, .doc dl, .doc table, .doc blockquote, .doc pre, .doc details {
   margin: 0 0 1rem;

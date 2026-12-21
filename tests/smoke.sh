@@ -103,10 +103,11 @@ check "dir with README renders it"             has /_example/ '<h1 id="lantern-e
 check "rendered md links the stylesheet"       has /_example/ '<link rel="stylesheet" href="/_shared/style.css">'
 check "README has edit tools"                 has /_example/ 'id="readme-edit"'
 check "direct README has edit tools"          has /_example/README.md 'data-readme-path="/_example/README.md"'
+check "README has a visitor list"             has /_example/ 'id="readme-visitors"'
 check "other Markdown has no edit tools"      lacks /_example/features.md 'id="readme-edit"'
 check "app has no README edit tools"          lacks /_example-app/ 'id="readme-edit"'
 check "shared editor script is served"        status /_shared/editor.js 200
-check "README loads editor layout"            has /_example/ 'href="/_shared/editor.css?v=3"'
+check "README loads editor layout"            has /_example/ 'href="/_shared/editor.css?v=4"'
 check "shared editor stylesheet is served"    ctype /_shared/editor.css text/css
 check ".md is rendered as HTML"                ctype /_example/features.md text/html
 check "code is highlighted"                    has /_example/features.md 'class="chroma"'
@@ -137,7 +138,7 @@ check "app without slash redirects"            status /_example-app 308
 check "app badge route answers HEAD"           bash -c "[[ \$(curl -s -o /dev/null -I -w '%{http_code}' '$BASE/_status/_example-app') == 200 ]]"
 
 if [[ -n "${THROWAWAY:-}" ]]; then
-  check "README saves, history, restrictions and unspoofable IP through Caddy" \
+  check "README saves, history, visitors, restrictions and unspoofable IP through Caddy" \
     env LANTERN_TEST_URL="$BASE" uv run --no-project python "$ROOT/tests/test_editor.py" CaddyEditorTests
   # The CLI of the temp copy, with no systemd user bus (macOS: its own launchd labels):
   # units look stopped and nothing reloads the real lantern.

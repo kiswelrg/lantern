@@ -47,8 +47,8 @@
 {{- end}}
 <script defer src="/_shared/lantern.js"></script>
 {{- if eq (last $parts) "README.md"}}
-<link rel="stylesheet" href="/_shared/editor.css?v=3">
-<script defer src="/_shared/editor.js?v=4"></script>
+<link rel="stylesheet" href="/_shared/editor.css?v=4">
+<script defer src="/_shared/editor.js?v=5"></script>
 {{- end}}
 </head>
 <body>
@@ -69,6 +69,10 @@
     <button type="button" id="readme-history" title="Edit history">
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2.6 7.4M3 4v7h7M12 7v5l3 2"/></svg>
       <span>History</span>
+    </button>
+    <button type="button" id="readme-visitors" title="Who opened this README">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 4.3a4 4 0 0 1 0 7.4M19 14.7a6 6 0 0 1 3 5.3v1"/></svg>
+      <span>Visitors</span>
     </button>
   </div>
   {{- end}}
@@ -100,6 +104,16 @@
   <div class="readme-actions">
     <button type="button" id="readme-history-more" hidden>Older edits</button>
     <button type="button" id="readme-history-close">Close</button>
+  </div>
+</dialog>
+<dialog id="readme-visitors-dialog" class="readme-dialog" aria-labelledby="readme-visitors-title">
+  <h2 id="readme-visitors-title">README visitors</h2>
+  <p id="readme-visitors-status" class="readme-status" role="status" aria-live="polite"></p>
+  <ol id="readme-visitors-list"></ol>
+  <p class="readme-status">Everyone who can open this page can see this list. Repeat opens from one IP within 30 minutes count once.</p>
+  <div class="readme-actions">
+    <button type="button" id="readme-visitors-more" hidden>Older visitors</button>
+    <button type="button" id="readme-visitors-close">Close</button>
   </div>
 </dialog>
 {{- end}}

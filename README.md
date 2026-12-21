@@ -45,6 +45,8 @@ See the [example app](apps/_example-app/README.md) and [app guide](skill/apps.md
 
 Open a site's `README.md` and use **Edit** to make changes or **History** to review them. Anyone who can reach Lantern can edit the original file.
 
+**Visitors** lists the IP addresses that opened the README in a browser over the last 90 days, and when. Everyone who can open the page can see it. Repeat opens from one IP within 30 minutes count once.
+
 ## Command reference
 
 Output of `lantern help`.

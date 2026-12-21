@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""README-only editor. Caddy connects over a private Unix socket; no dependencies."""
+"""README-only editor and visitor list. Caddy connects over a private Unix socket; no dependencies."""
 
 import argparse
 import difflib
@@ -14,7 +14,7 @@ import stat
 import sys
 import tempfile
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urlsplit
 
@@ -22,6 +22,9 @@ from urllib.parse import parse_qs, urlsplit
 MAX_DOCUMENT = 1024 * 1024
 MAX_REQUEST = MAX_DOCUMENT * 6 + 4096  # JSON may escape each Unicode character.
 PAGE_SIZE = 50
+VISIT_GAP = timedelta(minutes=30)  # Repeat opens from one IP within this time count once.
+VISIT_RETENTION = timedelta(days=90)
+VISIT_TIMES = 20  # Latest visits listed per visitor; the count covers all of them.
 
 
 class EditorError(Exception):
@@ -32,6 +35,11 @@ class EditorError(Exception):
 
 def revision(content):
     return hashlib.sha256(content).hexdigest()
+
+
+def utc_time(ago=timedelta()):
+    """Fixed-width UTC timestamp, so stored times compare correctly as text."""
+    return (datetime.now(timezone.utc) - ago).isoformat(timespec="milliseconds")
 
 
 def line_diff(before, after):
@@ -103,6 +111,17 @@ class Editor:
                 )
             """)
             db.execute("CREATE INDEX IF NOT EXISTS edits_path_id ON edits(path, id DESC)")
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS visits (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL,
+                    visitor_ip TEXT NOT NULL,
+                    visited_at TEXT NOT NULL
+                )
+            """)
+            db.execute("CREATE INDEX IF NOT EXISTS visits_path_ip ON visits(path, visitor_ip, visited_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS visits_time ON visits(visited_at)")
+            self.forget_old_visits(db)
             db.commit()
         self.database.chmod(0o600)
 
@@ -213,6 +232,52 @@ class Editor:
         entry = self.history_entry(document, entry_id)
         return {"id": entry["id"], **line_diff(entry["before_content"], entry["content"])}
 
+    @staticmethod
+    def forget_old_visits(db):
+        db.execute("DELETE FROM visits WHERE visited_at < ?", (utc_time(VISIT_RETENTION),))
+
+    def visit(self, document, visitor_ip):
+        self.document_path(document)
+        with closing(self.connect()) as db:
+            # Serializes tabs opened together, so they count as one visit.
+            db.execute("BEGIN IMMEDIATE")
+            self.forget_old_visits(db)
+            counted = db.execute("""
+                INSERT INTO visits (path, visitor_ip, visited_at)
+                SELECT ?, ?, ? WHERE NOT EXISTS (
+                    SELECT 1 FROM visits WHERE path = ? AND visitor_ip = ? AND visited_at > ?)
+            """, (document, visitor_ip, utc_time(),
+                  document, visitor_ip, utc_time(VISIT_GAP))).rowcount == 1
+            db.commit()
+        return {"counted": counted}
+
+    def visitors(self, document, viewer_ip, before=None):
+        """One entry per IP, latest visit first; `before` pages by each IP's latest visit id."""
+        self.document_path(document)
+        since = utc_time(VISIT_RETENTION)
+        with closing(self.connect()) as db:
+            db.execute("BEGIN")  # One snapshot, so totals and entries agree.
+            total = db.execute("""
+                SELECT COUNT(DISTINCT visitor_ip) AS visitors, COUNT(*) AS visits
+                FROM visits WHERE path = ? AND visited_at >= ?
+            """, (document, since)).fetchone()
+            rows = db.execute("""
+                SELECT visitor_ip, COUNT(*) AS visits, MAX(id) AS last_id
+                FROM visits WHERE path = ? AND visited_at >= ?
+                GROUP BY visitor_ip HAVING MAX(id) < ? ORDER BY last_id DESC LIMIT ?
+            """, (document, since, before or 9223372036854775807, PAGE_SIZE + 1)).fetchall()
+            entries = [{"visitor_ip": row["visitor_ip"], "visits": row["visits"],
+                        "visited_at": [visit["visited_at"] for visit in db.execute("""
+                            SELECT visited_at FROM visits
+                            WHERE path = ? AND visitor_ip = ? AND visited_at >= ?
+                            ORDER BY visited_at DESC LIMIT ?
+                        """, (document, row["visitor_ip"], since, VISIT_TIMES))]}
+                       for row in rows[:PAGE_SIZE]]
+        return {"viewer_ip": viewer_ip, "days": VISIT_RETENTION.days,
+                "total_visitors": total["visitors"], "total_visits": total["visits"],
+                "visitors": entries,
+                "next_before": rows[PAGE_SIZE - 1]["last_id"] if len(rows) > PAGE_SIZE else None}
+
 
 class EditorServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
@@ -250,11 +315,14 @@ class EditorHandler(BaseHTTPRequestHandler):
         self.dispatch()
 
     def do_POST(self):
+        self.dispatch()
+
+    def refuse(self):
         self.respond(405, {"error": "Use GET or PUT."})
 
-    do_DELETE = do_POST
-    do_PATCH = do_POST
-    do_OPTIONS = do_POST
+    do_DELETE = refuse
+    do_PATCH = refuse
+    do_OPTIONS = refuse
 
     def dispatch(self):
         try:
@@ -272,6 +340,9 @@ class EditorHandler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if self.command == "GET" and url.path == "/_editor/health":
             return {"ok": True}
+        # The only POST records a visit; documents are saved with PUT.
+        if self.command == "POST" and url.path != "/_editor/visit":
+            raise EditorError(405, "Use GET or PUT.")
         try:
             # Caddy OVERWRITES this header; the socket is only accessible to its user.
             address = ipaddress.ip_address(self.headers.get("X-Lantern-Editor-IP", ""))
@@ -284,8 +355,8 @@ class EditorHandler(BaseHTTPRequestHandler):
         if self.command == "GET":
             if url.path == "/_editor/document":
                 return editor.get(document, editor_ip)
-            if url.path in {"/_editor/history", "/_editor/revision", "/_editor/diff"}:
-                key = "before" if url.path.endswith("history") else "id"
+            if url.path in {"/_editor/history", "/_editor/visitors", "/_editor/revision", "/_editor/diff"}:
+                key = "before" if url.path in {"/_editor/history", "/_editor/visitors"} else "id"
                 value = query.get(key, [None])[0]
                 try:
                     number = int(value) if value is not None else None
@@ -295,21 +366,25 @@ class EditorHandler(BaseHTTPRequestHandler):
                         raise ValueError
                 except ValueError:
                     raise EditorError(400, "Invalid history entry.") from None
+                if url.path == "/_editor/visitors":
+                    return editor.visitors(document, editor_ip, number)
                 if key == "before":
                     return editor.history(document, number)
                 if url.path == "/_editor/diff":
                     return editor.history_diff(document, number)
                 return editor.history_entry(document, number)
-        elif url.path == "/_editor/document":
+        elif (self.command, url.path) in {("PUT", "/_editor/document"), ("POST", "/_editor/visit")}:
             origin = self.headers.get("Origin")
             try:
                 origin_url = urlsplit(origin) if origin is not None else None
             except ValueError:
-                raise EditorError(403, "Save requests must come from this Lantern site.") from None
+                raise EditorError(403, "This request must come from this Lantern site.") from None
             if (self.headers.get("Sec-Fetch-Site") not in {None, "same-origin", "none"} or
                     origin_url is not None and (origin_url.scheme not in {"http", "https"} or
                                                 origin_url.netloc != self.headers.get("Host"))):
-                raise EditorError(403, "Save requests must come from this Lantern site.")
+                raise EditorError(403, "This request must come from this Lantern site.")
+            if self.command == "POST":
+                return editor.visit(document, editor_ip)
             if self.headers.get_content_type() != "application/json":
                 raise EditorError(415, "Save requests must use application/json.")
             try:

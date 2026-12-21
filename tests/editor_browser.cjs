@@ -63,10 +63,11 @@ async function freePort() {
       executablePath: process.env.LANTERN_CHROME || '/usr/bin/google-chrome', args: ['--no-sandbox']});
     const context = await browser.newContext({viewport: {width: 1280, height: 900}});
     const page = await context.newPage();
-    const errors = [], mutations = [], historyRequests = [];
+    const errors = [], mutations = [], historyRequests = [], visits = [];
     page.on('pageerror', error => errors.push(error.message));
     page.on('request', request => {
       if (request.method() === 'PUT') mutations.push({method: request.method(), url: request.url(), body: request.postDataJSON()});
+      if (request.method() === 'POST') visits.push(request.url());
       if (/\/_editor\/(diff|revision)\?/.test(request.url())) historyRequests.push(request.url());
     });
     await page.goto(base + '/demo/');
@@ -119,6 +120,53 @@ async function freePort() {
     assert.equal(await page.locator('#readme-history-list pre').count(), 0, 'No full-file source panels');
     await page.screenshot({path: path.join(fixture, 'history-desktop.png')});
     await page.getByRole('button', {name: 'Close', exact: true}).click();
+
+    // The reload after saving is a repeat open, so this is still one visit.
+    await page.getByRole('button', {name: 'Visitors', exact: true}).click();
+    await page.locator('.readme-visitor').waitFor();
+    assert.equal(await page.locator('#readme-visitors-status').innerText(), '1 visitor · 1 visit in the last 90 days');
+    assert.deepEqual(await page.locator('.readme-visitor > span').allInnerTexts(), ['127.0.0.1you', '1 visit', 'just now']);
+    await page.locator('#readme-visitors-list summary').click();
+    assert.equal(await page.locator('.readme-visitor-times li').count(), 1);
+    await page.getByRole('button', {name: 'Close', exact: true}).click();
+    assert.equal(visits.length, 2);
+
+    // A busy README, with colleagues on other machines.
+    const ago = minutes => new Date(Date.now() - minutes * 60000).toISOString();
+    await page.route('**/_editor/visitors?*', route => route.fulfill({json: new URL(route.request().url()).searchParams.has('before') ?
+      {viewer_ip: '192.168.1.42', days: 90, total_visitors: 4, total_visits: 1240, next_before: null,
+        visitors: [{visitor_ip: '192.168.1.90', visits: 1, visited_at: [ago(60 * 24 * 40)]}]} :
+      {viewer_ip: '192.168.1.42', days: 90, total_visitors: 4, total_visits: 1240, next_before: 7, visitors: [
+        {visitor_ip: '192.168.1.42', visits: 9, visited_at: [5, 200, 1700].map(ago)},
+        {visitor_ip: 'fd12:3456:789a:bcde:1234:5678:9abc:def0', visits: 1229, visited_at: [60 * 24 * 3, 60 * 24 * 4].map(ago)},
+        {visitor_ip: '<img src=x>', visits: 1, visited_at: [ago(60 * 24 * 11)]}]}}));
+    async function openVisitors() {
+      await page.getByRole('button', {name: 'Visitors', exact: true}).click();
+      await page.locator('#readme-visitors-list summary').first().click();
+      await page.locator('.readme-visitor-times').first().waitFor({state: 'visible'});
+    }
+    await openVisitors();
+    assert.equal(await page.locator('.readme-visitor-you').count(), 1);
+    assert.equal(await page.locator('.readme-visitor-seen').first().innerText(), '5 minutes ago');
+    assert.match(await page.locator('.readme-visitor-times').first().innerText(), /and 6 earlier visits$/);
+    assert.equal(await page.locator('#readme-visitors-list img').count(), 0, 'Visitor data is plain text');
+    await page.screenshot({path: path.join(fixture, 'visitors-desktop.png')});
+    await page.getByRole('button', {name: 'Older visitors', exact: true}).click();
+    await page.getByText('192.168.1.90', {exact: true}).waitFor();
+    assert.equal(await page.locator('.readme-visitor').count(), 4);
+    assert.equal(await page.locator('#readme-visitors-more').isVisible(), false);
+    await page.getByRole('button', {name: 'Close', exact: true}).click();
+    await page.setViewportSize({width: 390, height: 844});
+    await openVisitors();
+    assert.equal(await page.locator('#readme-visitors-dialog').evaluate(el => el.scrollWidth > el.clientWidth), false);
+    await page.screenshot({path: path.join(fixture, 'visitors-mobile.png')});
+    await page.getByRole('button', {name: 'Close', exact: true}).click();
+    await page.setViewportSize({width: 1280, height: 900});
+    await page.emulateMedia({colorScheme: 'dark'});
+    await openVisitors();
+    await page.screenshot({path: path.join(fixture, 'visitors-dark.png')});
+    await page.getByRole('button', {name: 'Close', exact: true}).click();
+    await page.emulateMedia({colorScheme: null});
 
     // Another tab's save must leave this tab's unsaved text visible on a conflict.
     await page.getByRole('button', {name: 'Edit README', exact: true}).click();
@@ -188,7 +236,7 @@ async function freePort() {
     assert(mutations.every(request => request.url.startsWith(base + '/_editor/document?')));
     assert(historyRequests.length > 0 && historyRequests.every(url => url.includes('/_editor/diff?')), 'Fetch compact diffs for history');
     console.log(JSON.stringify({status: 'passed', saveAndReload: true, crlfPreserved: true,
-      historyAndIp: true, compactLineDiffs: true, staleSaveRetainsInput: true, cancelPreservesInput: true,
+      historyAndIp: true, visitors: true, compactLineDiffs: true, staleSaveRetainsInput: true, cancelPreservesInput: true,
       inertHistoryHtml: true, mobileOverflow: false, desktopLayout, mobileLayout, pageErrors: errors,
       webmcpRegistryAvailable: webmcp, screenshots: fixture}, null, 2));
   } finally {

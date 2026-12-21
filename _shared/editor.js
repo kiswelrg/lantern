@@ -1,4 +1,4 @@
-// README-only editing. Source and old revisions always use value/textContent.
+// README-only editing, history and visitors. Source and old revisions always use value/textContent.
 (function () {
   "use strict";
   var tools = document.querySelector("[data-readme-path]");
@@ -222,4 +222,97 @@
   more.addEventListener("click", loadHistory);
   history.addEventListener("close", function () { historySession++; });
   document.getElementById("readme-history-close").addEventListener("click", function () { history.close(); });
+
+  // Count this visit once the page is really shown: browsers may load it ahead of time.
+  // Reading must keep working without the editor service, so failures stay silent.
+  var visitRecorded = new Promise(function (resolve) {
+    if (document.prerendering) document.addEventListener("prerenderingchange", resolve, { once: true });
+    else resolve();
+  }).then(function () { return request("visit", { method: "POST", keepalive: true }); }).catch(function () {});
+
+  var visitors = document.getElementById("readme-visitors-dialog");
+  var visitorsList = document.getElementById("readme-visitors-list");
+  var visitorsStatus = document.getElementById("readme-visitors-status");
+  var visitorsMore = document.getElementById("readme-visitors-more");
+  var visitorsSession = 0, visitorsBefore = null;
+
+  function plural(count, noun) { return count.toLocaleString() + " " + noun + (count === 1 ? "" : "s"); }
+
+  function lastSeen(date) {
+    var now = new Date(), minutes = Math.floor((now - date) / 60000);
+    if (minutes < 1) return "just now";
+    if (minutes < 60) return plural(minutes, "minute") + " ago";
+    if (date.toDateString() === now.toDateString()) {
+      return "today, " + date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    }
+    return date.toLocaleDateString([], { month: "short", day: "numeric" });
+  }
+
+  function span(className, text) {
+    var element = document.createElement("span");
+    element.className = className;
+    element.textContent = text;
+    return element;
+  }
+
+  function appendVisitor(visitor, viewerIp) {
+    var details = document.createElement("details");
+    details.setAttribute("name", "readme-visitors-entry");
+    var summary = document.createElement("summary");
+    var row = span("readme-visitor", "");
+    var ip = span("readme-visitor-ip", visitor.visitor_ip);
+    if (visitor.visitor_ip === viewerIp) ip.appendChild(span("readme-visitor-you", "you"));
+    var latest = new Date(visitor.visited_at[0]);
+    var seen = span("readme-visitor-seen", lastSeen(latest));
+    seen.title = latest.toLocaleString();
+    row.append(ip, span("readme-visitor-count", plural(visitor.visits, "visit")), seen);
+    summary.appendChild(row);
+    var times = document.createElement("ul");
+    times.className = "readme-visitor-times";
+    visitor.visited_at.forEach(function (time) {
+      var item = document.createElement("li");
+      item.textContent = new Date(time).toLocaleString();
+      times.appendChild(item);
+    });
+    var earlier = visitor.visits - visitor.visited_at.length;
+    if (earlier > 0) {
+      var rest = document.createElement("li");
+      rest.textContent = "and " + plural(earlier, "earlier visit");
+      times.appendChild(rest);
+    }
+    details.append(summary, times);
+    var entry = document.createElement("li");
+    entry.appendChild(details);
+    visitorsList.appendChild(entry);
+  }
+
+  async function loadVisitors() {
+    var session = visitorsSession;
+    visitorsMore.disabled = true;
+    message(visitorsStatus, "Loading…");
+    try {
+      await visitRecorded;
+      var data = await request("visitors" + (visitorsBefore ? "?before=" + visitorsBefore : ""));
+      if (session !== visitorsSession) return;
+      data.visitors.forEach(function (visitor) { appendVisitor(visitor, data.viewer_ip); });
+      visitorsBefore = data.next_before;
+      visitorsMore.hidden = !visitorsBefore;
+      message(visitorsStatus, data.total_visits ? plural(data.total_visitors, "visitor") + " · " +
+        plural(data.total_visits, "visit") + " in the last " + data.days + " days" : "No visits yet.");
+    } catch (error) {
+      if (session === visitorsSession) { message(visitorsStatus, error.message, true); visitorsMore.hidden = !visitorsBefore; }
+    } finally { if (session === visitorsSession) visitorsMore.disabled = false; }
+  }
+
+  document.getElementById("readme-visitors").addEventListener("click", function () {
+    visitorsSession++;
+    visitorsList.replaceChildren();
+    visitorsBefore = null;
+    visitorsMore.hidden = true;
+    visitors.showModal();
+    loadVisitors();
+  });
+  visitorsMore.addEventListener("click", loadVisitors);
+  visitors.addEventListener("close", function () { visitorsSession++; });
+  document.getElementById("readme-visitors-close").addEventListener("click", function () { visitors.close(); });
 })();

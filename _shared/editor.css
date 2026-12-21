@@ -151,10 +151,37 @@
 .readme-shortcut { color: var(--fg-muted); font-size: 0.8rem; }
 .readme-editor-footer .readme-actions { margin: 0; }
 
-#readme-history-list { list-style: none; margin: 0; padding: 0; }
-#readme-history-list li + li { margin-top: 0.6rem; }
-#readme-history-list details { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.65rem 0.8rem; }
-#readme-history-list summary { cursor: pointer; font-size: 0.9rem; overflow-wrap: anywhere; }
+#readme-history-list, #readme-visitors-list { list-style: none; margin: 0; padding: 0; }
+#readme-history-list li + li, #readme-visitors-list > li + li { margin-top: 0.6rem; }
+:is(#readme-history-list, #readme-visitors-list) details { border: 1px solid var(--border); border-radius: var(--radius); padding: 0.65rem 0.8rem; }
+:is(#readme-history-list, #readme-visitors-list) summary { cursor: pointer; font-size: 0.9rem; overflow-wrap: anywhere; }
+/* The summary keeps its disclosure marker; the columns sit beside it. */
+.readme-visitor {
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr) 6rem 9rem;
+  gap: 0 1rem;
+  width: calc(100% - 1.5rem);
+  vertical-align: top;
+  font-variant-numeric: tabular-nums;
+}
+.readme-visitor-count, .readme-visitor-seen { color: var(--fg-muted); text-align: right; }
+.readme-visitor-you {
+  margin-left: 0.6rem;
+  padding: 0.05rem 0.4rem;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-radius: 4px;
+  font-size: 0.75rem;
+}
+.readme-visitor-times {
+  list-style: none;
+  margin: 0.6rem 0 0;
+  padding: 0 0 0 1.1rem;
+  color: var(--fg-muted);
+  font-size: 0.85rem;
+  line-height: 1.8;
+  font-variant-numeric: tabular-nums;
+}
 .readme-revision-id { display: inline-block; margin-left: 0.7rem; color: var(--fg-muted); font-size: 0.8rem; }
 .readme-diff-counts { display: flex; gap: 1rem; margin: 0.8rem 0 0.6rem; font: 500 0.8rem var(--font-mono); }
 .readme-diff-count-add { color: var(--ok); }
@@ -173,7 +200,9 @@
 
 @media (max-width: 40rem) {
   .lantern-bar-inner { padding: 0.5rem 0.75rem; gap: 0.5rem; }
-  .readme-tools button { padding: 0.45rem 0.4rem; gap: 0.3rem; }
+  /* Icons only: three labels would crowd out the breadcrumbs. Screen readers keep the text. */
+  .readme-tools button { position: relative; padding: 0.6rem; }
+  .readme-tools button span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   #readme-editor {
     width: calc(100% - 1rem);
     height: calc(100vh - 1rem);
@@ -183,7 +212,10 @@
   #readme-source { padding: 1rem; }
   .readme-format, .readme-shortcut { display: none; }
   .readme-editor-footer { justify-content: flex-end; }
-  #readme-history-list details { padding: 0.6rem; }
+  :is(#readme-history-list, #readme-visitors-list) details { padding: 0.6rem; }
+  .readme-visitor { grid-template-columns: minmax(0, 1fr) auto; }
+  .readme-visitor-ip { grid-column: 1 / -1; }
+  .readme-visitor-count { text-align: left; }
   .readme-diff { font-size: 0.75rem; }
   .readme-diff-line { grid-template-columns: 3.5ch 3.5ch 1.5ch minmax(0, 1fr); }
 }

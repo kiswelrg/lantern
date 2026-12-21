@@ -5,6 +5,7 @@ The Caddy checks run only against the throwaway server created by smoke.sh.
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import http.client
 import importlib.util
 import json
@@ -285,16 +286,97 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(result["editor_ip"], "192.168.0.69")
 
 
+    def visit(self, ip="192.168.0.69", *, ago=timedelta(), **kwargs):
+        """Record a visit as if it happened `ago` before now."""
+        now = datetime.now(timezone.utc) - ago
+        with patch.object(module, "datetime") as clock:
+            clock.now.return_value = now
+            return self.request("visit", method="POST", headers={"X-Lantern-Editor-IP": ip}, **kwargs)
+
+    def test_visits_are_grouped_by_ip_with_the_latest_visitor_first(self):
+        self.assertEqual(self.request("visitors")[1]["visitors"], [])
+        for ip, hours in [("192.168.0.10", 50), ("192.168.0.11", 30), ("192.168.0.10", 2)]:
+            self.assertEqual(self.visit(ip, ago=timedelta(hours=hours)), (200, {"counted": True}))
+        status, result = self.request("visitors")
+        self.assertEqual(status, 200)
+        self.assertEqual((result["viewer_ip"], result["days"], result["total_visitors"], result["total_visits"]),
+                         ("192.168.0.69", 90, 2, 3))
+        self.assertEqual([(entry["visitor_ip"], entry["visits"]) for entry in result["visitors"]],
+                         [("192.168.0.10", 2), ("192.168.0.11", 1)])
+        times = result["visitors"][0]["visited_at"]
+        self.assertEqual(times, sorted(times, reverse=True))
+        self.assertTrue(all(time.endswith("+00:00") for time in times))
+        # Visits are per README and leave its edit history alone.
+        nested = self.repo / "notes"
+        nested.mkdir()
+        (nested / "README.md").write_text("Nested")
+        self.assertEqual(self.request("visitors", path="/demo/notes/README.md")[1]["total_visits"], 0)
+        self.assertEqual(self.request("history")[1]["edits"], [])
+
+    def test_repeat_opens_within_30_minutes_count_once_per_ip(self):
+        for minutes, counted in [(65, True), (36, False), (34, True), (5, False), (0, True)]:
+            with self.subTest(minutes=minutes):
+                self.assertEqual(self.visit(ago=timedelta(minutes=minutes))[1], {"counted": counted})
+        self.assertEqual(self.visit("192.168.0.70")[1], {"counted": True})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            headers = {"X-Lantern-Editor-IP": "192.168.0.71"}
+            outcomes = list(pool.map(lambda _: self.request("visit", method="POST", headers=headers)[1]["counted"], range(4)))
+        self.assertEqual(sorted(outcomes), [False, False, False, True])
+
+    def test_visits_are_forgotten_after_90_days(self):
+        self.visit("192.168.0.10", ago=timedelta(days=91))
+        self.visit("192.168.0.11", ago=timedelta(days=89))
+        count = "SELECT COUNT(*) FROM visits"
+        with closing(sqlite3.connect(self.editor.database)) as db:
+            self.assertEqual(db.execute(count).fetchone(), (2,))
+            # Hidden as soon as it expires, deleted at the next visit or service start.
+            _, result = self.request("visitors")
+            self.assertEqual((result["total_visitors"], result["total_visits"]), (1, 1))
+            module.Editor(self.root)
+            self.assertEqual(db.execute(count).fetchone(), (1,))
+            self.visit("192.168.0.12", ago=timedelta(days=-2))
+            self.assertEqual(db.execute("SELECT visitor_ip FROM visits").fetchall(), [("192.168.0.12",)])
+
+    def test_visitor_pagination_and_listed_times(self):
+        for index in range(53):
+            self.visit(f"192.168.1.{index}", ago=timedelta(hours=60 - index))
+        _, page = self.request("visitors")
+        self.assertEqual(len(page["visitors"]), 50)
+        self.assertEqual(page["visitors"][0]["visitor_ip"], "192.168.1.52")
+        _, older = self.request("visitors", before=page["next_before"])
+        self.assertEqual([entry["visitor_ip"] for entry in older["visitors"]],
+                         ["192.168.1.2", "192.168.1.1", "192.168.1.0"])
+        self.assertEqual((older["total_visitors"], older["next_before"]), (53, None))
+        self.assertEqual(self.request("visitors", before="bad")[0], 400)
+        for index in range(25):
+            self.visit("192.168.1.99", ago=timedelta(hours=25 - index))
+        entry = self.request("visitors")[1]["visitors"][0]
+        self.assertEqual((entry["visitor_ip"], entry["visits"], len(entry["visited_at"])), ("192.168.1.99", 25, 20))
+
+    def test_visits_reject_other_files_other_origins_and_missing_ip(self):
+        for path in ["/demo/index.md", "/demo/../README.md", "/demo/.git/README.md", "/_shared/README.md"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.visit(path=path)[0], 403)
+                self.assertEqual(self.request("visitors", path=path)[0], 403)
+        self.assertEqual(self.visit(path="/demo/missing/README.md")[0], 404)
+        for headers in [{"Origin": "http://evil.test"}, {"Sec-Fetch-Site": "cross-site"}]:
+            self.assertEqual(self.request("visit", method="POST", headers=headers)[0], 403)
+        self.assertEqual(self.request("visit", method="POST", headers={"X-Lantern-Editor-IP": "forged"})[0], 400)
+        self.assertEqual(self.request("visit")[0], 404)
+        self.assertEqual(self.request("visit", method="DELETE")[0], 405)
+        self.assertEqual(self.request("visitors")[1]["total_visits"], 0)
+
+
 @unittest.skipUnless(os.environ.get("LANTERN_TEST_URL"), "Only run against smoke.sh's throwaway server")
 class CaddyEditorTests(unittest.TestCase):
-    def request(self, endpoint, *, data=None, path="/_smoke/README.md"):
+    def request(self, endpoint, *, data=None, path="/_smoke/README.md", method=None):
         url = os.environ["LANTERN_TEST_URL"] + "/_editor/" + endpoint + "?" + urlencode({"path": path})
         headers = {"X-Lantern-Editor-IP": "192.168.0.69", "X-Forwarded-For": "192.168.0.69"}
         body = None
         if data is not None:
             body = json.dumps(data).encode()
             headers["Content-Type"] = "application/json"
-        request = Request(url, body, headers, method="PUT" if data else "GET")
+        request = Request(url, body, headers, method=method or ("PUT" if data else "GET"))
         try:
             with urlopen(request, timeout=10) as response:
                 return response.status, json.load(response)
@@ -323,6 +405,16 @@ class CaddyEditorTests(unittest.TestCase):
             self.assertEqual(self.request("document", data={"content": "Stale", "revision": doc["revision"]})[0], 409)
         finally:
             self.assertEqual(self.request("document", data={"content": doc["content"], "revision": saved["revision"]})[0], 200)
+
+    def test_caddy_records_the_real_peer_as_visitor(self):
+        # Fetching the page alone (curl, lantern check) is not a visit; its script reports one.
+        with urlopen(os.environ["LANTERN_TEST_URL"] + "/_smoke/", timeout=10):
+            pass
+        self.assertEqual(self.request("visitors")[1]["total_visits"], 0)
+        self.assertEqual(self.request("visit", method="POST"), (200, {"counted": True}))
+        _, result = self.request("visitors")
+        self.assertEqual(result["viewer_ip"], "127.0.0.1")
+        self.assertEqual([entry["visitor_ip"] for entry in result["visitors"]], ["127.0.0.1"])
 
     def test_caddy_rejects_apps_and_other_files(self):
         self.assertEqual(self.request("document", path="/_example-app/README.md")[0], 403)

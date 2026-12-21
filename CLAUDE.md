@@ -20,6 +20,11 @@ Adding a doc = create a symlink. Adding an app = drop a folder + one enable comm
   its TCP peer; clients cannot spoof the recorded address. Apps have no editor.
   History uses `/_editor/diff` to show grouped line changes with three context lines;
   `/_editor/revision` and the stored full snapshots remain intact.
+  Visitors: `editor.js` reports each README open (`POST /_editor/visit`), so `curl` and
+  `lantern check` don't count. The `visits` table in the same database keeps IP and UTC time
+  for 90 days, one row per IP and README per 30 minutes; `/_editor/visitors` lists them by IP,
+  for everyone. Caddy sends absolute-form request lines to the socket: compare the parsed
+  `url.path`, never `self.path`.
 - **Static docs** live in each repo; `sites/<name>` is a symlink to that repo's docs folder.
   URL: `http://<host>:<port>/<name>/`. Pages and tools that belong to no repo live in the
   **content repo** (`lantern-content`, sibling of lantern; `LANTERN_CONTENT` in `lantern.env`
@@ -69,8 +74,8 @@ lantern/
 │   ├── lantern.service          # runs caddy
 │   ├── lantern-app@.service     # template unit for all apps
 │   └── lantern-editor.service   # README saves and SQLite history
-├── server/editor.py       # README save/history service (stdlib only, via uv)
-├── .state/                # private, gitignored editor socket and SQLite history
+├── server/editor.py       # README save/history/visitors service (stdlib only, via uv)
+├── .state/                # private, gitignored editor socket, SQLite history and visits
 ├── _shared/
 │   ├── md.html            # markdown page template
 │   ├── index.html         # landing page template (lists sites/ and apps/)
@@ -78,7 +83,7 @@ lantern/
 │   ├── error.html         # error page template (handle_errors)
 │   ├── lantern.js         # copy buttons, URLs in code -> links, heading anchors, mermaid init,
 │   │                      #   app up/down badges
-│   ├── editor.js          # README-only editor and history dialogs
+│   ├── editor.js          # README-only editor, history and visitors dialogs
 │   ├── editor.css         # README toolbar and viewport-sized source editor
 │   ├── style.css          # default style (+ variants like paper.css that @import it)
 │   └── vendor/            # mermaid, etc. — vendored, NO CDN (versions in vendor/README.md)
